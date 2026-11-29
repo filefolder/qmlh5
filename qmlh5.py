@@ -32,11 +32,12 @@ Limitations
   AttribDict (custom XML namespaces such as ``catalog:datasource`` or
   ``ns0:FEcode`` from USGS/IRIS feeds) are not preserved. A binary
   columnar format cannot accommodate arbitrary user-defined XML.
-* Comments without an explicit ``resource_id`` will receive a fresh
-  auto-generated id on each XML serialization (an ObsPy quirk, not a
-  qmlh5 issue) — the underlying data is preserved.
 """
 from __future__ import annotations
+
+# Single source of truth for the version: pyproject.toml reads this, and it
+# is written into every .h5 file as the "format_version" attribute.
+__version__ = "1.4.0"
 import json, math
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
@@ -59,10 +60,10 @@ try:
 except ImportError:
     OBSPY_AVAILABLE = False
 
-# tqdm is an optional dependency. When present, write operations show a
-# progress bar per event. `tqdm.auto` picks the right frontend for terminal
-# vs notebook automatically. If tqdm isn't installed, the progress=True
-# default silently falls back to no bar.
+# tqdm is a declared dependency (pyproject.toml) and drives the read/write
+# progress bars; `tqdm.auto` picks the right frontend for terminal vs
+# notebook. The import guard just keeps qmlh5 importable if it's missing,
+# in which case progress=True silently shows no bar.
 try:
     from tqdm.auto import tqdm
     TQDM_AVAILABLE = True
@@ -171,6 +172,15 @@ def _qeu(obj, attr, sub="uncertainty"):
     qe = _qe(obj, attr)
     if qe is None: return _NaN
     v = getattr(qe, sub, None); return float(v) if v is not None else _NaN
+def _xq(d, prefix, obj, attr, subs=("lower_uncertainty","upper_uncertainty","confidence_level")):
+    """Append the non-`uncertainty` QuantityError sub-fields of obj.<attr>
+    into accumulator dict `d` as `<prefix>_lower_unc` / `_upper_unc` / `_conf`
+    (NaN when absent; obj may be None)."""
+    names={"lower_uncertainty":"lower_unc","upper_uncertainty":"upper_unc",
+           "confidence_level":"conf"}
+    for sub in subs:
+        d[f"{prefix}_{names[sub]}"].append(_qeu(obj,attr,sub) if obj is not None else _NaN)
+
 def _benc(v): return np.int8(-1) if v is None else np.int8(1 if v else 0)
 def _bdec(v): return None if int(v)==-1 else bool(v)
 def _of(v):  return float(v) if v is not None else _NaN
@@ -274,7 +284,7 @@ class qmlh5:
     with qmlh5("cat.h5")     as q: cat = q.read_catalog()
     with qmlh5("cat.h5")     as q: d = q.origins_dataframe()
     """
-    FORMAT="qmlh5"; FORMAT_VERSION="1.0"; QUAKEML_VERSION="1.2"; CHUNK=1024
+    FORMAT="qmlh5"; FORMAT_VERSION=__version__; QUAKEML_VERSION="1.2"; CHUNK=1024
 
     # Which table each query_* method's returned row indices refer to.
     # Used by query_events() to auto-resolve the table without the caller
@@ -289,11 +299,21 @@ class qmlh5:
     def __init__(self,path,mode="r"):
         self._path=path; self._mode=mode; self._f=None
 
-    def __enter__(self):
-        self._f=h5py.File(self._path,self._mode); return self
+    def _open_h5(self):
+        try:
+            self._f=h5py.File(self._path,self._mode)
+        except OSError as err:
+            if "signature" in str(err):
+                raise OSError(
+                    f"{self._path!r} is not an HDF5/qmlh5 file. To read QuakeML "
+                    f"or SeisComP XML use qmlh5.read_catalog(path), which "
+                    f"detects the format automatically.") from err
+            raise
+        return self
+    def __enter__(self): return self._open_h5()
     def __exit__(self,*_):
         if self._f: self._f.close(); self._f=None
-    def open(self):  self._f=h5py.File(self._path,self._mode); return self
+    def open(self): return self._open_h5()
     def close(self):
         if self._f: self._f.close(); self._f=None
 
@@ -446,6 +466,11 @@ class qmlh5:
                 gfid=[],fid=[],stft=[],stfd=[],stfr=[],stfdc=[],
                 mid=[],cat=[],inv=[],ci=[],duoff=[],ducnt=[],coff=[],ccnt=[])
         du=dict(wt=[],sc=[],cc=[],sp=[],lp=[])
+        # Extra QuantityError sub-field columns (lower/upper/confidence) for
+        # fields whose primary columns only hold `uncertainty`. Column name ->
+        # list; written alongside the parent group on every flush.
+        from collections import defaultdict
+        for _d in (ar,sm,pk,am,fm,mt): _d["_x"]=defaultdict(list)
 
         # ---- _flush_chunk: append per-row accumulators to extensible datasets
         # ---- and clear them. Called periodically during the event loop and
@@ -458,6 +483,9 @@ class qmlh5:
         def _i32(lst): return np.array(lst,dtype=np.int32)
         def _u8(lst):  return np.array(lst,dtype=np.uint8)
         def _i8(lst):  return np.array(lst,dtype=np.int8)
+
+        def _fx(g,d):
+            for k,v in d.items(): self._ds_append(g,k,_f64(v))
 
         def _flush_chunk():
             if ev["pid"]:
@@ -589,6 +617,7 @@ class qmlh5:
                 self._ds_append(g,"ci_idx",_i32(ar["ci"]))
                 self._ds_append(g,"comment_offset",_u32(ar["coff"])); self._ds_append(g,"comment_count",_u32(ar["ccnt"]))
                 self._n_ar_written+=n
+                _fx(g,ar["_x"])
                 for k in ar: ar[k].clear()
 
             if mg["pid"]:
@@ -616,6 +645,7 @@ class qmlh5:
                 self._ds_append(g,"method_id",self._sa(sm["mid"])); self._ds_append(g,"waveform_idx",_u32(sm["wfidx"]))
                 self._ds_append(g,"ci_idx",_i32(sm["ci"]))
                 self._ds_append(g,"comment_offset",_u32(sm["coff"])); self._ds_append(g,"comment_count",_u32(sm["ccnt"]))
+                _fx(g,sm["_x"])
                 for k in sm: sm[k].clear()
 
             if sc["smid"]:
@@ -643,6 +673,7 @@ class qmlh5:
                 self._ds_append(g,"eval_status",_u8(pk["estat"]),enum_map=EVALUATION_STATUS)
                 self._ds_append(g,"ci_idx",_i32(pk["ci"]))
                 self._ds_append(g,"comment_offset",_u32(pk["coff"])); self._ds_append(g,"comment_count",_u32(pk["ccnt"]))
+                _fx(g,pk["_x"])
                 for k in pk: pk[k].clear()
 
             if am["pid"]:
@@ -664,6 +695,7 @@ class qmlh5:
                 self._ds_append(g,"eval_status",_u8(am["estat"]),enum_map=EVALUATION_STATUS)
                 self._ds_append(g,"ci_idx",_i32(am["ci"]))
                 self._ds_append(g,"comment_offset",_u32(am["coff"])); self._ds_append(g,"comment_count",_u32(am["ccnt"]))
+                _fx(g,am["_x"])
                 for k in am: am[k].clear()
 
             if tw["beg"]:
@@ -706,6 +738,7 @@ class qmlh5:
                 self._ds_append(g,"comment_offset",_u32(fm["coff"])); self._ds_append(g,"comment_count",_u32(fm["ccnt"]))
                 self._ds_append(g,"waveform_pool_offset",_u32(fm["wpoff"]))
                 self._ds_append(g,"waveform_pool_count",_u32(fm["wpcnt"]))
+                _fx(g,fm["_x"])
                 for k in fm: fm[k].clear()
             if fmwp:
                 g=_g("focal_mechanisms")
@@ -739,6 +772,7 @@ class qmlh5:
                 self._ds_append(g,"data_used_offset",_u32(mt["duoff"])); self._ds_append(g,"data_used_count",_u32(mt["ducnt"]))
                 self._ds_append(g,"comment_offset",_u32(mt["coff"])); self._ds_append(g,"comment_count",_u32(mt["ccnt"]))
                 self._n_mt_written+=n
+                _fx(g,mt["_x"])
                 for k in mt: mt[k].clear()
 
             if du["wt"]:
@@ -837,6 +871,7 @@ class qmlh5:
                     ar["az"].append(_of(a.azimuth))
                     ar["dist"].append(_of(a.distance))
                     ar["tov"].append(_fv(a,"takeoff_angle")); ar["tou"].append(_qeu(a,"takeoff_angle"))
+                    _xq(ar["_x"],"takeoff",a,"takeoff_angle")
                     ar["tr"].append(_of(a.time_residual))
                     ar["hsr"].append(_of(a.horizontal_slowness_residual))
                     ar["br"].append(_of(a.backazimuth_residual))
@@ -953,6 +988,7 @@ class qmlh5:
                 sm["val"].append(_fv(s,"mag")); sm["unc"].append(_qeu(s,"mag"))
                 sm["lo"].append(_qeu(s,"mag","lower_uncertainty"))
                 sm["hi"].append(_qeu(s,"mag","upper_uncertainty"))
+                _xq(sm["_x"],"mag",s,"mag",subs=("confidence_level",))
                 sm["type"].append(s.station_magnitude_type or "")
                 sm["amid"].append(_rid(s.amplitude_id)); sm["mid"].append(_rid(s.method_id))
                 sm["wfidx"].append(int(wf.add(s.waveform_id)))
@@ -973,6 +1009,8 @@ class qmlh5:
                 pk["hsu"].append(_qeu(p,"horizontal_slowness"))
                 pk["bzv"].append(_fv(p,"backazimuth"))
                 pk["bzu"].append(_qeu(p,"backazimuth"))
+                _xq(pk["_x"],"hslow",p,"horizontal_slowness")
+                _xq(pk["_x"],"baz",p,"backazimuth")
                 pk["smid"].append(_rid(p.slowness_method_id))
                 pk["onset"].append(_enc(p.onset,_R_PICK_ONSET))
                 pk["ph"].append(getattr(ph,"code",str(ph)) if ph else "")
@@ -1001,11 +1039,13 @@ class qmlh5:
                 am["unit"].append(_enc(a.unit,_R_AMP_UNIT))
                 am["mid"].append(_rid(a.method_id))
                 am["perv"].append(_fv(a,"period")); am["peru"].append(_qeu(a,"period"))
+                _xq(am["_x"],"period",a,"period")
                 am["snr"].append(_of(a.snr)); am["twidx"].append(twidx)
                 am["pkid"].append(_rid(a.pick_id))
                 am["wfidx"].append(int(wf.add(a.waveform_id)))
                 am["fid"].append(_rid(a.filter_id))
                 am["stv"].append(_tv(a,"scaling_time")); am["stu"].append(_qeu(a,"scaling_time"))
+                _xq(am["_x"],"scaling_time",a,"scaling_time")
                 am["mhint"].append(a.magnitude_hint or "")
                 am["emode"].append(_enc(a.evaluation_mode,_R_EVAL_MODE))
                 am["estat"].append(_enc(a.evaluation_status,_R_EVAL_STATUS))
@@ -1039,11 +1079,13 @@ class qmlh5:
                     mt["doid"].append(_rid(mt_obj.derived_origin_id))
                     mt["mmid"].append(_rid(mt_obj.moment_magnitude_id))
                     mt["scv"].append(_fv(mt_obj,"scalar_moment")); mt["scu"].append(_qeu(mt_obj,"scalar_moment"))
+                    _xq(mt["_x"],"scalar_moment",mt_obj,"scalar_moment")
                     # Tensor components: in ObsPy these are flat floats with
                     # paired `<comp>_errors` QuantityError objects.
                     tens=mt_obj.tensor
                     for comp,short in [("m_rr","rr"),("m_tt","tt"),("m_pp","pp"),
                                        ("m_rt","rt"),("m_rp","rp"),("m_tp","tp")]:
+                        _xq(mt["_x"],short,tens,comp)
                         if tens is None:
                             mt[f"{short}_v"].append(_NaN); mt[f"{short}_u"].append(_NaN); continue
                         tc=getattr(tens,comp,None)
@@ -1102,6 +1144,13 @@ class qmlh5:
                 tazv,tazu,tplv,tplu,tlnv,tlnu=_axv("t_axis")
                 pazv,pazu,pplv,pplu,plnv,plnu=_axv("p_axis")
                 nazv,nazu,nplv,nplu,nlnv,nlnu=_axv("n_axis")
+                for _pre,_pl in (("np1",np1),("np2",np2)):
+                    for _a in ("strike","dip","rake"):
+                        _xq(fm["_x"],f"{_pre}_{_a}",_pl,_a)
+                for _pre,_an in (("t","t_axis"),("p","p_axis"),("n","n_axis")):
+                    _ax=getattr(pa,_an,None) if pa is not None else None
+                    for _a in ("azimuth","plunge","length"):
+                        _xq(fm["_x"],f"{_pre}_{_a}",_ax,_a)
                 fm["pid"].append(_rid(f_m.resource_id)); fm["eidx"].append(eidx)
                 fm["toid"].append(_rid(f_m.triggering_origin_id))
                 fm["np1sv"].append(s1); fm["np1su"].append(su1)
@@ -1254,10 +1303,24 @@ class qmlh5:
         out=[]
         for i in range(off,off+cnt):
             c=Comment(text=txt[i])
-            if cid[i]: c.resource_id=_make_rid(cid[i])
+            # Comment() auto-generates a random id; restore "no id" faithfully.
+            c.resource_id=_make_rid(cid[i]) if cid[i] else None
             c.creation_info=self._mk_ci(ci_rows,cidx_arr[i])
             out.append(c)
         return out
+
+    @staticmethod
+    def _qe_from(cols,i,unc_key,prefix):
+        """Build a QuantityError from `<unc_key>` plus the optional
+        `<prefix>_lower_unc` / `_upper_unc` / `_conf` columns. Files written
+        before qmlh5 1.4 lack the optional columns; those sub-fields are None."""
+        def g(k):
+            c=cols.get(k)
+            return None if c is None else _nn(float(c[i]))
+        return QuantityError(uncertainty=g(unc_key),
+                             lower_uncertainty=g(f"{prefix}_lower_unc"),
+                             upper_uncertainty=g(f"{prefix}_upper_unc"),
+                             confidence_level=g(f"{prefix}_conf"))
 
     def _eidx(self,g,ei):
         if g is None: return np.array([],dtype=np.int64)
@@ -1280,7 +1343,8 @@ class qmlh5:
             second and the bar would just flash by).
         starttime, endtime : str or :class:`~obspy.UTCDateTime`, optional
             Time-range filter applied BEFORE constructing ObsPy objects. Each
-            event's first origin's `time` is used as its representative time.
+            event's preferred origin time (or first origin, if no preferred
+            origin is set) is used as its representative time.
             Events with no origins are excluded when either bound is given.
             A real speedup vs filtering the loaded catalog after the fact
             because per-event ObsPy object construction (the dominant read
@@ -1334,10 +1398,11 @@ class qmlh5:
             am_s, am_e = self._build_event_slices(am_cols, n)
             fm_s, fm_e = self._build_event_slices(fm_cols, n)
 
-            # Optional time-range filtering. We use each event's first origin's
-            # `time_value` as its representative time (cheap — the column is
-            # already prefetched, and `og_s[ei]` is the row index of that
-            # origin). Events with no origins, or with NaN origin times, are
+            # Optional time-range filtering. Each event's representative time
+            # is its PREFERRED origin's time, falling back to its first origin
+            # when no preferred origin is set or it can't be found among the
+            # event's origins (columns are already prefetched, so this is
+            # cheap). Events with no origins, or with NaN origin times, are
             # excluded from time-filtered results because there's no defensible
             # time to compare against. The filter is applied to `event_indices`
             # before the per-event loop, so the per-event ObsPy object
@@ -1348,7 +1413,13 @@ class qmlh5:
                 if og_cols is not None and og_s is not None:
                     has_orig = og_s < og_e
                     if has_orig.any():
-                        event_times[has_orig] = og_cols["time_value"][og_s[has_orig]]
+                        rows = og_s.copy()
+                        og_pid = og_cols["public_id"]
+                        for ei_ in np.flatnonzero(has_orig & (po != "")):
+                            s_, e_ = og_s[ei_], og_e[ei_]
+                            hit = np.flatnonzero(og_pid[s_:e_] == po[ei_])
+                            if hit.size: rows[ei_] = s_ + hit[0]
+                        event_times[has_orig] = og_cols["time_value"][rows[has_orig]]
                 mask = ~np.isnan(event_times)
                 if starttime is not None:
                     st = _ts(UTCDateTime(starttime))
@@ -1528,7 +1599,8 @@ class qmlh5:
                 time_weight=_nn(float(tw[i])),horizontal_slowness_weight=_nn(float(hsw[i])),
                 backazimuth_weight=_nn(float(bw[i])),earth_model_id=_make_rid(emid[i]),
                 creation_info=self._mk_ci(ci_rows,int(ci_i[i])))
-            if ta: ar.takeoff_angle_errors=QuantityError(uncertainty=_nn(float(tou[i])))
+            if ta is not None:
+                ar.takeoff_angle_errors=self._qe_from(cols,i,"takeoff_uncertainty","takeoff")
             ar.comments=self._mk_comments(txt,cid,cidx,ci_rows,int(coff[i]),int(ccnt[i]))
             out.append(ar)
         return out
@@ -1627,8 +1699,7 @@ class qmlh5:
                 method_id=_make_rid(mid[i]),
                 waveform_id=wf_rows[wfidx] if wfidx<len(wf_rows) else None,
                 creation_info=self._mk_ci(ci_rows,int(ci_i[i])))
-            sm.mag_errors=QuantityError(uncertainty=_nn(float(mu[i])),
-                lower_uncertainty=_nn(float(mlo[i])),upper_uncertainty=_nn(float(mhi[i])))
+            sm.mag_errors=self._qe_from(cols,i,"mag_uncertainty","mag")
             sm.comments=self._mk_comments(txt,cid,cidx,ci_rows,int(coff[i]),int(ccnt[i]))
             out.append(sm)
         return out
@@ -1651,7 +1722,7 @@ class qmlh5:
             tvv=_nn(float(tv[i])); wfidx=int(wfidx_col[i])
             hsv=_nn(float(hsv_c[i])); bvz=_nn(float(bzv_c[i]))
             p=Pick(resource_id=_make_rid(pid[i]),
-                time=_from_ts(tvv) if tvv else None,
+                time=_from_ts(tvv) if tvv is not None else None,
                 waveform_id=wf_rows[wfidx] if wfidx<len(wf_rows) else None,
                 filter_id=_make_rid(fid[i]),method_id=_make_rid(mid[i]),
                 horizontal_slowness=hsv,backazimuth=bvz,
@@ -1665,8 +1736,10 @@ class qmlh5:
             p.time_errors=QuantityError(uncertainty=_nn(float(tu[i])),
                 lower_uncertainty=_nn(float(tlo[i])),upper_uncertainty=_nn(float(thi[i])),
                 confidence_level=_nn(float(tcf[i])))
-            if hsv: p.horizontal_slowness_errors=QuantityError(uncertainty=_nn(float(hsu_c[i])))
-            if bvz: p.backazimuth_errors=QuantityError(uncertainty=_nn(float(bzu_c[i])))
+            if hsv is not None:
+                p.horizontal_slowness_errors=self._qe_from(cols,i,"hslow_uncertainty","hslow")
+            if bvz is not None:
+                p.backazimuth_errors=self._qe_from(cols,i,"baz_uncertainty","baz")
             p.comments=self._mk_comments(txt,cid,cidx,ci_rows,int(coff[i]),int(ccnt[i]))
             out.append(p)
         return out
@@ -1700,7 +1773,7 @@ class qmlh5:
                 pick_id=_make_rid(pkid[i]),
                 waveform_id=wf_rows[wfidx] if wfidx<len(wf_rows) else None,
                 filter_id=_make_rid(fid[i]),
-                scaling_time=_from_ts(sv) if sv else None,
+                scaling_time=_from_ts(sv) if sv is not None else None,
                 magnitude_hint=(mhint[i] or None),
                 evaluation_mode=_dec(int(emode[i]),EVALUATION_MODE),
                 evaluation_status=_dec(int(estat[i]),EVALUATION_STATUS),
@@ -1708,8 +1781,10 @@ class qmlh5:
             a.generic_amplitude_errors=QuantityError(uncertainty=_nn(float(au[i])),
                 lower_uncertainty=_nn(float(alo[i])),upper_uncertainty=_nn(float(ahi[i])),
                 confidence_level=_nn(float(acf[i])))
-            if pv: a.period_errors=QuantityError(uncertainty=_nn(float(peru[i])))
-            if sv: a.scaling_time_errors=QuantityError(uncertainty=_nn(float(stu[i])))
+            if pv is not None:
+                a.period_errors=self._qe_from(cols,i,"period_uncertainty","period")
+            if sv is not None:
+                a.scaling_time_errors=self._qe_from(cols,i,"scaling_time_unc","scaling_time")
             a.comments=self._mk_comments(txt,cid,cidx,ci_rows,int(coff[i]),int(ccnt[i]))
             out.append(a)
         return out
@@ -1734,15 +1809,15 @@ class qmlh5:
             s1=gf("np1_strike_value")
             if s1 is not None:
                 np1=NodalPlane(strike=s1,dip=gf("np1_dip_value"),rake=gf("np1_rake_value"))
-                np1.strike_errors=QuantityError(uncertainty=gf("np1_strike_unc"))
-                np1.dip_errors=QuantityError(uncertainty=gf("np1_dip_unc"))
-                np1.rake_errors=QuantityError(uncertainty=gf("np1_rake_unc"))
+                for _a in ("strike","dip","rake"):
+                    setattr(np1,f"{_a}_errors",
+                            self._qe_from(cols,i,f"np1_{_a}_unc",f"np1_{_a}"))
             s2=gf("np2_strike_value")
             if s2 is not None:
                 np2=NodalPlane(strike=s2,dip=gf("np2_dip_value"),rake=gf("np2_rake_value"))
-                np2.strike_errors=QuantityError(uncertainty=gf("np2_strike_unc"))
-                np2.dip_errors=QuantityError(uncertainty=gf("np2_dip_unc"))
-                np2.rake_errors=QuantityError(uncertainty=gf("np2_rake_unc"))
+                for _a in ("strike","dip","rake"):
+                    setattr(np2,f"{_a}_errors",
+                            self._qe_from(cols,i,f"np2_{_a}_unc",f"np2_{_a}"))
             if np1 or np2:
                 pp=int(pp_col[i])
                 nps=NodalPlanes(nodal_plane_1=np1,nodal_plane_2=np2,
@@ -1754,9 +1829,9 @@ class qmlh5:
                 if v is None: return None
                 ax=Axis(azimuth=v,plunge=gf(f"{prefix}_plunge_value"),
                         length=gf(f"{prefix}_length_value"))
-                ax.azimuth_errors=QuantityError(uncertainty=gf(f"{prefix}_azimuth_unc"))
-                ax.plunge_errors=QuantityError(uncertainty=gf(f"{prefix}_plunge_unc"))
-                ax.length_errors=QuantityError(uncertainty=gf(f"{prefix}_length_unc"))
+                for _a in ("azimuth","plunge","length"):
+                    setattr(ax,f"{_a}_errors",
+                            self._qe_from(cols,i,f"{prefix}_{_a}_unc",f"{prefix}_{_a}"))
                 return ax
             t_ax=_ax("t"); p_ax=_ax("p"); n_ax=_ax("n")
             if t_ax or p_ax: pa=PrincipalAxes(t_axis=t_ax,p_axis=p_ax,n_axis=n_ax)
@@ -1794,11 +1869,11 @@ class qmlh5:
             tensor=Tensor()
             for short,attr in [("rr","m_rr"),("tt","m_tt"),("pp","m_pp"),
                                 ("rt","m_rt"),("rp","m_rp"),("tp","m_tp")]:
-                v=gf(f"{short}_value"); u=gf(f"{short}_unc")
+                v=gf(f"{short}_value")
                 if v is not None:
                     setattr(tensor,attr,v)
-                    if u is not None:
-                        setattr(tensor,f"{attr}_errors",QuantityError(uncertainty=u))
+                    setattr(tensor,f"{attr}_errors",
+                            self._qe_from(cols,idx,f"{short}_unc",short))
         # stf
         stft=_dec(int(cols["stf_type"][idx]),SOURCE_TIME_FUNC_TYPE)
         stfd=gf("stf_duration")
@@ -1828,7 +1903,8 @@ class qmlh5:
             category=_dec(int(cols["category"][idx]),MT_CATEGORY),
             inversion_type=_dec(int(cols["inversion_type"][idx]),MT_INVERSION_TYPE),
             creation_info=self._mk_ci(ci_rows,int(cols["ci_idx"][idx])))
-        if sm_v is not None: mt.scalar_moment_errors=QuantityError(uncertainty=sm_u)
+        if sm_v is not None:
+            mt.scalar_moment_errors=self._qe_from(cols,idx,"scalar_moment_unc","scalar_moment")
         mt.data_used=data_used
         mt.comments=self._mk_comments(txt,cid,cidx,ci_rows,
             int(cols["comment_offset"][idx]),int(cols["comment_count"][idx]))
@@ -2174,8 +2250,8 @@ class qmlh5:
         latitude_errors.uncertainty / longitude_errors.uncertainty.
         Those two are a RealQuantity sharing units with latitude/
         longitude (degrees per spec) and are the field that ends up
-        mislabeled for catalogs sourced from SeisComP/SCML (see prior
-        discussion). OriginUncertainty's horizontal fields are plain
+        mislabeled for catalogs sourced from SeisComP/SCML, where these
+        uncertainties may be in km rather than degrees. OriginUncertainty's horizontal fields are plain
         values, unambiguously metres regardless of source, so this
         sidesteps that whole question rather than resolving it.
 
@@ -2292,16 +2368,97 @@ class qmlh5:
 #   cat.write_catalog("out.h5")        # method patched onto Catalog below
 #
 # ---------------------------------------------------------------------------
+_H5_FORMATS = {None, "QMLH5", "H5", "HDF5"}
+
+
+def _is_qmlh5_file(path, format=None):
+    """Decide whether `path` should be read by qmlh5 itself (HDF5) or handed
+    to ObsPy (QuakeML, SeisComP XML, ...). An explicit non-HDF5 ``format``
+    always goes to ObsPy; otherwise the file's HDF5 signature decides."""
+    fmt = format.upper() if isinstance(format, str) else format
+    if fmt not in _H5_FORMATS:
+        return False
+    if fmt is not None:
+        return True
+    import os
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"No such file: {path!r}")
+    return h5py.is_hdf5(path)
+
+
+def _preferred_or_first_origin(e):
+    """Event's preferred origin, matched by id among its own origins (no
+    reliance on ObsPy's global resource registry), else its first origin."""
+    if not e.origins: return None
+    po = _rid(e.preferred_origin_id)
+    if po:
+        for o in e.origins:
+            if _rid(o.resource_id) == po: return o
+    return e.origins[0]
+
+
+def _origin_time_filter(cat, starttime, endtime):
+    """Apply the same time rule qmlh5.read_catalog uses: each event's
+    preferred origin time (falling back to its first origin) is its
+    representative time; events without an origin time are dropped whenever
+    a bound is given."""
+    if starttime is None and endtime is None:
+        return cat
+    st = UTCDateTime(starttime) if starttime is not None else None
+    et = UTCDateTime(endtime) if endtime is not None else None
+    keep = []
+    for e in cat:
+        o = _preferred_or_first_origin(e)
+        t = o.time if o is not None else None
+        if t is None: continue
+        if st is not None and t < st: continue
+        if et is not None and t > et: continue
+        keep.append(e)
+    cat.events = keep
+    return cat
+
+
+def _read_with_obspy(path, format=None, event_indices=None,
+                     starttime=None, endtime=None):
+    """Read a non-HDF5 event file (QuakeML, SeisComP XML/SCML, NLLoc, ...)
+    via :func:`obspy.read_events`, then apply qmlh5-style filtering."""
+    if not OBSPY_AVAILABLE:
+        raise ImportError("ObsPy is required to read XML event files")
+    from obspy import read_events as _obspy_read_events
+    kw = {} if format is None else {"format": format}
+    cat = _obspy_read_events(path, **kw)
+    if event_indices is not None:
+        cat.events = [cat.events[int(i)] for i in event_indices]
+    return _origin_time_filter(cat, starttime, endtime)
+
+
+def _read_one(path, event_indices=None, progress=True,
+              starttime=None, endtime=None, format=None):
+    if _is_qmlh5_file(path, format):
+        with qmlh5(path, "r") as q:
+            return q.read_catalog(event_indices=event_indices, progress=progress,
+                                  starttime=starttime, endtime=endtime)
+    return _read_with_obspy(path, format=format, event_indices=event_indices,
+                            starttime=starttime, endtime=endtime)
+
+
 def read_catalog(path, event_indices=None, progress=True,
-                 starttime=None, endtime=None):
-    """Read one or more QuakeML/HDF5 files and return an ObsPy :class:`Catalog`.
+                 starttime=None, endtime=None, format=None):
+    """Read one or more event files and return an ObsPy :class:`Catalog`.
+
+    qmlh5 (HDF5) files are read natively. Any other file — QuakeML,
+    SeisComP XML (SCML/SC3ML), or anything else :func:`obspy.read_events`
+    understands — is detected automatically and read through ObsPy, so
+    ``qmlh5.write_catalog(qmlh5.read_catalog("events.scml"), "events.h5")``
+    converts in one step.
 
     Parameters
     ----------
     path : str
-        Path to a qmlh5 file, or a glob pattern (``*``, ``?``, ``[...]``)
-        that expands to one or more files.  When the pattern matches multiple
-        files they are read in sorted order and merged into a single catalog.
+        Path to an event file, or a glob pattern (``*``, ``?``, ``[...]``)
+        that expands to one or more files (formats may be mixed).  When the
+        pattern matches multiple files they are read in sorted order and
+        merged into a single catalog.
         ``event_indices`` is ignored when multiple files are matched.
     event_indices : iterable of int, optional
         Subset of event row indices to load from a *single* file.  Ignored
@@ -2312,10 +2469,16 @@ def read_catalog(path, event_indices=None, progress=True,
         100 events or fewer.
     starttime, endtime : str or :class:`~obspy.UTCDateTime`, optional
         Time-range filter applied BEFORE constructing ObsPy objects. Each
-        event's first origin's `time` is used as its representative time.
+        event's preferred origin time (or first origin, if no preferred
+        origin is set) is used as its representative time.
         Events with no origins are excluded when either bound is given.
         Faster than ``cat.filter(...)`` after loading because filtered-out
-        events skip per-event ObsPy object construction entirely.
+        events skip per-event ObsPy object construction entirely (for
+        qmlh5 files; XML files are parsed in full and then filtered).
+    format : str, optional
+        Force a format instead of auto-detecting. ``"QMLH5"`` (or ``"H5"``)
+        for qmlh5 files; any ObsPy event format name otherwise, e.g.
+        ``"SC3ML"``/``"SCML"`` for SeisComP XML or ``"QUAKEML"``.
 
     Returns
     -------
@@ -2324,20 +2487,23 @@ def read_catalog(path, event_indices=None, progress=True,
     import glob as _glob
     expanded = sorted(_glob.glob(str(path)))
     if len(expanded) > 1:
+        if event_indices is not None:
+            import warnings
+            warnings.warn(f"event_indices is ignored because {path!r} matched "
+                          f"{len(expanded)} files; it only applies to a single file.",
+                          UserWarning, stacklevel=2)
         if OBSPY_AVAILABLE:
             merged = Catalog()
         else:
             raise ImportError("ObsPy is required to merge multiple files")
         for p in expanded:
-            with qmlh5(p, "r") as q:
-                merged += q.read_catalog(progress=progress,
-                                         starttime=starttime, endtime=endtime)
+            merged += _read_one(p, progress=progress, starttime=starttime,
+                                endtime=endtime, format=format)
         return merged
     # single file (glob matched exactly one, or no glob chars — open as-is)
     single = expanded[0] if expanded else str(path)
-    with qmlh5(single, "r") as q:
-        return q.read_catalog(event_indices=event_indices, progress=progress,
-                              starttime=starttime, endtime=endtime)
+    return _read_one(single, event_indices=event_indices, progress=progress,
+                     starttime=starttime, endtime=endtime, format=format)
 
 
 def write_catalog(catalog, path, progress=True, chunk_size=10000):
@@ -2423,9 +2589,10 @@ write_events = write_catalog
 #
 # ---------------------------------------------------------------------------
 def add(*paths):
-    """Load and merge multiple qmlh5 files into one ObsPy :class:`Catalog`.
+    """Load and merge multiple event files into one ObsPy :class:`Catalog`.
 
     Accepts individual file paths, glob patterns, or any mix of the two.
+    qmlh5, QuakeML and SeisComP XML files may be mixed (see read_catalog).
     Files are read in sorted order when a glob expands to multiple matches.
 
     Parameters
@@ -2469,7 +2636,11 @@ if OBSPY_AVAILABLE:
 
     def _catalog_iadd_qmlh5(self, other):
         if isinstance(other, qmlh5):
-            other = other.read_catalog()
+            if other._f is None:          # not opened yet: open just for this read
+                with qmlh5(other._path, "r") as q:
+                    other = q.read_catalog()
+            else:
+                other = other.read_catalog()
         return _orig_catalog_iadd(self, other)
 
     Catalog.__iadd__ = _catalog_iadd_qmlh5

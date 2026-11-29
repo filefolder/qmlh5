@@ -4,9 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "qmlh5"
-version = "1.3.0"
+dynamic = ["version"]
 description = "QuakeML to HDF5 read/write utility for ObsPy earthquake catalog objects"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.9"
 dependencies = ['obspy','h5py','numpy',"tqdm"]
+
+[tool.setuptools]
+py-modules = ["qmlh5"]
+
+[tool.setuptools.dynamic]
+version = {attr = "qmlh5.__version__"}

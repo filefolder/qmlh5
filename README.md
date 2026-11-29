@@ -7,6 +7,23 @@ For an example 80,000 event catalog object (with arrivals),
  * writing to h5 now takes < 5 minutes (a 3.3G file)
  * reading the h5 back in takes < 15 minutes
 
+Version 1.4 (29 Nov 2026)
+ - read_catalog / read_events / add() now also read SeisComP XML (SCML/SC3ML),
+   QuakeML, or any other ObsPy event format; the format is auto-detected
+   (or force it with format="SCML" etc.). HDF5 and XML files can be mixed in globs.
+ - Clearer error when qmlh5.qmlh5() is pointed at a non-HDF5 file
+ - Fix `cat += qmlh5.qmlh5('file.h5')` on an unopened instance
+ - lower/upper uncertainty and confidence level are now stored
+   for pick slowness/backazimuth, arrival takeoff angle, amplitude period/scaling
+   time, nodal planes, principal axes, moment tensor, and station magnitudes
+   (previously only `uncertainty` was kept). Older files still read normally.
+ - Errors on values that are exactly 0 (e.g. backazimuth 0°) are no longer dropped
+ - starttime/endtime filtering now uses each event's preferred origin
+   (falling back to the first origin when none is set)
+ - Comments without a resource ID are read back without one (no random IDs)
+ - Warn when event_indices is given with a glob that matches several files
+ - Add tests: `python -m pytest tests`
+
 Version 1.3 (13 Oct 2026)
  - New ways to merge catalogs (e.g. cat += qmlh5.add('202?.h5'))
  - Add mirror functions read_events and write_events to match ObsPy behavior
@@ -41,6 +58,10 @@ cat = qmlh5.read_catalog('huge_ml_catalog.h5')
 cat_2006 = qmlh5.read_catalog('huge_ml_catalog.h5',
                               starttime=UTCDateTime(2006,1,1),
                               endtime=UTCDateTime(2007,1,1))
+
+# SeisComP XML (or QuakeML) is read too, auto-detected — handy for converting
+cat = qmlh5.read_catalog('events.scml')          # or format="SCML" to force
+qmlh5.write_catalog(cat, 'events.h5')
 
 # you can write this as QML or SCML or whatever obspy supports
 cat.write('out.qml',format='QUAKEML')
