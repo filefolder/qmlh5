@@ -23,6 +23,8 @@ Version 1.4 (29 Nov 2026)
  - Comments without a resource ID are read back without one (no random IDs)
  - Warn when event_indices is given with a glob that matches several files
  - Add tests: `python -m pytest tests`
+ - Per-file tqdm progress bar when reading a glob of files or using add()
+   (add() gains a progress= argument)
 
 Version 1.3 (13 Oct 2026)
  - New ways to merge catalogs (e.g. cat += qmlh5.add('202?.h5'))

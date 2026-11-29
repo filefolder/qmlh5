@@ -2442,6 +2442,23 @@ def _read_one(path, event_indices=None, progress=True,
                             starttime=starttime, endtime=endtime)
 
 
+def _read_many(paths, progress=True, starttime=None, endtime=None, format=None):
+    """Read several files into one Catalog, with an outer per-file tqdm bar
+    (the per-event bar of each qmlh5 file appears beneath it)."""
+    import os
+    merged = Catalog()
+    if progress and TQDM_AVAILABLE and len(paths) > 1:
+        it = tqdm(paths, desc="Reading files", unit="file", leave=False)
+    else:
+        it = paths
+    for p in it:
+        if it is not paths:
+            it.set_postfix_str(os.path.basename(p))
+        merged += _read_one(p, progress=progress, starttime=starttime,
+                            endtime=endtime, format=format)
+    return merged
+
+
 def read_catalog(path, event_indices=None, progress=True,
                  starttime=None, endtime=None, format=None):
     """Read one or more event files and return an ObsPy :class:`Catalog`.
@@ -2464,9 +2481,10 @@ def read_catalog(path, event_indices=None, progress=True,
         Subset of event row indices to load from a *single* file.  Ignored
         when ``path`` expands to more than one file.
     progress : bool, optional
-        Show a tqdm progress bar while reconstructing events. Defaults to
-        ``True``. Has no effect if tqdm is not installed, or for catalogs of
-        100 events or fewer.
+        Show a tqdm progress bar while reconstructing events, plus a
+        per-file bar when ``path`` matches several files. Defaults to
+        ``True``. Has no effect if tqdm is not installed; the per-event bar
+        is skipped for catalogs of 100 events or fewer.
     starttime, endtime : str or :class:`~obspy.UTCDateTime`, optional
         Time-range filter applied BEFORE constructing ObsPy objects. Each
         event's preferred origin time (or first origin, if no preferred
@@ -2492,14 +2510,10 @@ def read_catalog(path, event_indices=None, progress=True,
             warnings.warn(f"event_indices is ignored because {path!r} matched "
                           f"{len(expanded)} files; it only applies to a single file.",
                           UserWarning, stacklevel=2)
-        if OBSPY_AVAILABLE:
-            merged = Catalog()
-        else:
+        if not OBSPY_AVAILABLE:
             raise ImportError("ObsPy is required to merge multiple files")
-        for p in expanded:
-            merged += _read_one(p, progress=progress, starttime=starttime,
-                                endtime=endtime, format=format)
-        return merged
+        return _read_many(expanded, progress=progress, starttime=starttime,
+                          endtime=endtime, format=format)
     # single file (glob matched exactly one, or no glob chars — open as-is)
     single = expanded[0] if expanded else str(path)
     return _read_one(single, event_indices=event_indices, progress=progress,
@@ -2588,7 +2602,7 @@ write_events = write_catalog
 #   cat += qmlh5_instance          # via Catalog.__iadd__ monkey-patch below
 #
 # ---------------------------------------------------------------------------
-def add(*paths):
+def add(*paths, progress=True):
     """Load and merge multiple event files into one ObsPy :class:`Catalog`.
 
     Accepts individual file paths, glob patterns, or any mix of the two.
@@ -2599,6 +2613,9 @@ def add(*paths):
     ----------
     *paths : str
         One or more file paths or glob patterns (e.g. ``'*.h5'``).
+    progress : bool, optional
+        Show tqdm progress bars (one per file, plus per-event bars for
+        large qmlh5 files). Defaults to ``True``.
 
     Returns
     -------
@@ -2621,10 +2638,7 @@ def add(*paths):
             resolved.extend(expanded)
         else:
             resolved.append(str(p))   # keep as-is so the open() error is informative
-    merged = Catalog()
-    for path in resolved:
-        merged += read_catalog(path)
-    return merged
+    return _read_many(resolved, progress=progress)
 
 
 # Support  cat += qmlh5_instance  by patching __iadd__ on ObsPy's Catalog.
